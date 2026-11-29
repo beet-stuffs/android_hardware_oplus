@@ -5,6 +5,12 @@
 
 #include "FusionLightProcessor.h"
 
+#include <algorithm>
+#include <cmath>
+#include <deque>
+#include <optional>
+#include <vector>
+
 #include <android-base/logging.h>
 #include <android-base/properties.h>
 
@@ -319,6 +325,67 @@ std::optional<CwbSample> SelectScreenSample(std::chrono::nanoseconds event_time,
     return std::nullopt;
 }
 
+// Stock LuxMedianFiltering from the sensor service: reports a fixed rank of the last
+// LuxFilterNum lux values, the median by default. A jump larger than LuxDeltaMax, or a gap of
+// 2s or more, restarts the window and is reported right away.
+class LuxMedianFilter {
+  public:
+    void configure(int32_t filter_num, int32_t filter_index, int32_t delta_max) {
+        filter_num_ = filter_num;
+        if (filter_index == -1) {
+            filter_index = filter_num % 2 == 0 ? filter_num / 2 - 1 : filter_num / 2;
+        }
+        filter_index_ = std::max(filter_index, 0);
+        delta_max_ = delta_max;
+        reset();
+    }
+
+    void reset() {
+        values_.clear();
+        reported_.reset();
+        last_timestamp_.reset();
+    }
+
+    float next(float lux, int64_t timestamp) {
+        if (filter_num_ <= 0 || !std::isfinite(lux)) {
+            return lux;
+        }
+        lux = std::max(lux, 0.0f);
+
+        // Unlike stock, the first value is reported as is instead of as 0.
+        const bool restart = !last_timestamp_.has_value() || timestamp <= *last_timestamp_ ||
+                             timestamp - *last_timestamp_ >= kRestartGapNs ||
+                             !reported_.has_value() || std::abs(lux - *reported_) > delta_max_;
+        last_timestamp_ = timestamp;
+        if (restart) {
+            values_.assign(1, lux);
+            reported_ = lux;
+            return lux;
+        }
+
+        if (values_.size() >= static_cast<size_t>(filter_num_)) {
+            values_.pop_front();
+        }
+        values_.push_back(lux);
+        if (static_cast<size_t>(filter_index_) < values_.size()) {
+            std::vector<float> sorted(values_.begin(), values_.end());
+            std::nth_element(sorted.begin(), sorted.begin() + filter_index_, sorted.end());
+            reported_ = sorted[filter_index_];
+        }
+        return *reported_;
+    }
+
+  private:
+    static constexpr int64_t kRestartGapNs = 2'000'000'000;
+
+    int32_t filter_num_ = 0;
+    int32_t filter_index_ = 0;
+    int32_t delta_max_ = 0;
+    std::deque<float> values_;
+    std::optional<float> reported_;
+    std::optional<int64_t> last_timestamp_;
+};
+
 Event MakeFusionLightEvent(const Event& event, int32_t fusion_light_handle, float lux) {
     Event result = event;
     result.sensorHandle = fusion_light_handle;
@@ -340,7 +407,12 @@ struct FusionLightProcessor::SharedState {
         return true;
     }
 
-    void enqueueDeliveryLocked(Event event) { delivery.push_back(std::move(event)); }
+    void enqueueDeliveryLocked(Event event) {
+        if (event.sensorType == SensorType::LIGHT) {
+            event.u.scalar = lux_filter.next(event.u.scalar, event.timestamp);
+        }
+        delivery.push_back(std::move(event));
+    }
 
     void finishWaitingLocked() {
         if (!waiting_for_sample.has_value()) {
@@ -442,6 +514,7 @@ struct FusionLightProcessor::SharedState {
     std::optional<PendingEvent> waiting_for_sample;
     std::deque<Event> delivery;
     std::deque<CwbSample> screen_samples;
+    LuxMedianFilter lux_filter;
     std::chrono::nanoseconds minimum_frame_start{0};
     int32_t brightness = -1;
     bool active = false;
@@ -483,8 +556,15 @@ bool FusionLightProcessor::initializeLocked() {
         view_calibration = LoadViewCalibration(*config);
     }
     sampler_.setConfig(config->cwb);
+    if (config->lux_filter_num > 0) {
+        LOG(INFO) << "FusionLight lux median filter: num=" << config->lux_filter_num
+                  << " index=" << config->lux_filter_index
+                  << " delta_max=" << config->lux_delta_max;
+    }
     {
         std::lock_guard lock(state_->mutex);
+        state_->lux_filter.configure(config->lux_filter_num, config->lux_filter_index,
+                                     config->lux_delta_max);
         state_->config = std::move(*config);
         state_->calibration = std::move(calibration);
         state_->view_calibration = std::move(view_calibration);
@@ -500,6 +580,7 @@ void FusionLightProcessor::setEnabled(bool enabled) {
         {
             std::lock_guard lock(state_->mutex);
             state_->active = true;
+            state_->lux_filter.reset();
             state_->screen_samples.clear();
             state_->waiting_for_sample.reset();
             state_->delivery.clear();

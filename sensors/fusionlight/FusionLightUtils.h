@@ -71,6 +71,11 @@ struct FusionConfig {
     bool channel_count_policy_supported = false;
     bool fod_linearity_segment_supported = false;
 
+    // Median filter on the reported lux, 0 disables it.
+    int32_t lux_filter_num = 0;
+    int32_t lux_filter_index = -1;
+    int32_t lux_delta_max = 0;
+
     CwbConfig cwb;
 
     std::vector<ValueRange> linearity_brightness;

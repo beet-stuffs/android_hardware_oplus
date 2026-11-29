@@ -487,7 +487,12 @@ bool ParseConfig(std::istream& stream, FusionConfig& config, std::string& error)
         (common.isMember("LowLightAccuracy") &&
          !ReadNumber(common["LowLightAccuracy"], config.low_light_accuracy)) ||
         (common["SensorModule"].isMember("SensorModuleId") &&
-         !ReadInt(common["SensorModule"]["SensorModuleId"], config.sensor_module_id))) {
+         !ReadInt(common["SensorModule"]["SensorModuleId"], config.sensor_module_id)) ||
+        (common["MedianFilteringSupported"].asBool() &&
+         (!ReadRequiredInt(common, "LuxFilterNum", config.lux_filter_num) ||
+          (common.isMember("LuxFilterIndex") &&
+           !ReadInt(common["LuxFilterIndex"], config.lux_filter_index)) ||
+          !ReadRequiredInt(common, "LuxDeltaMax", config.lux_delta_max)))) {
         error = "invalid CommonConfig";
         return false;
     }
