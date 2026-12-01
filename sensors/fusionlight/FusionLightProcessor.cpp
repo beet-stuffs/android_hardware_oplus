@@ -9,6 +9,7 @@
 #include <cmath>
 #include <deque>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include <android-base/logging.h>
@@ -328,6 +329,59 @@ std::optional<CwbSample> SelectScreenSample(std::chrono::nanoseconds event_time,
 // Stock LuxMedianFiltering from the sensor service: reports a fixed rank of the last
 // LuxFilterNum lux values, the median by default. A jump larger than LuxDeltaMax, or a gap of
 // 2s or more, restarts the window and is reported right away.
+// Stock low light stability rules for under-display sensors, from StabilityProcess in
+// oplus-services. In the dark this sensor reads 0 or about 2-3 lux depending on what the screen
+// shows (readings under LowLightAccuracy are reported as 0).
+// - A rise only counts from 4.2 lux (STABLE_RIGHT_MIN_LUX_UNDER_SCREEN_LIGHT with
+//   persist.sys.oplus.lowlightreport=1, the default).
+// - From 2 lux or less, a drop only counts once the lux of the last 10 s sums to sqrt(2) or less
+//   (WeakLightSpecialShakeRange, on by default).
+// Otherwise the last reported lux is repeated.
+class LowLightStabilizer {
+  public:
+    void reset() {
+        window_.clear();
+        window_sum_ = 0.0;
+        reported_.reset();
+    }
+
+    float next(float lux, int64_t timestamp) {
+        if (!std::isfinite(lux)) {
+            return lux;
+        }
+        if (!window_.empty() && timestamp < window_.back().first) {
+            reset();
+        }
+        window_.emplace_back(timestamp, lux);
+        window_sum_ += lux;
+        while (window_.front().first < timestamp - kWeakLightWindowNs) {
+            window_sum_ -= window_.front().second;
+            window_.pop_front();
+        }
+
+        if (reported_.has_value()) {
+            if (lux > *reported_ && lux < kRiseMinLux) {
+                return *reported_;
+            }
+            if (lux < *reported_ && *reported_ <= kWeakLightLux && window_sum_ > kWeakLightSumLux) {
+                return *reported_;
+            }
+        }
+        reported_ = lux;
+        return lux;
+    }
+
+  private:
+    static constexpr float kRiseMinLux = 4.2f;
+    static constexpr float kWeakLightLux = 2.0f;
+    static constexpr double kWeakLightSumLux = 1.41421356;
+    static constexpr int64_t kWeakLightWindowNs = 10'000'000'000;
+
+    std::deque<std::pair<int64_t, float>> window_;
+    double window_sum_ = 0.0;
+    std::optional<float> reported_;
+};
+
 class LuxMedianFilter {
   public:
     void configure(int32_t filter_num, int32_t filter_index, int32_t delta_max) {
@@ -410,6 +464,7 @@ struct FusionLightProcessor::SharedState {
     void enqueueDeliveryLocked(Event event) {
         if (event.sensorType == SensorType::LIGHT) {
             event.u.scalar = lux_filter.next(event.u.scalar, event.timestamp);
+            event.u.scalar = low_light.next(event.u.scalar, event.timestamp);
         }
         delivery.push_back(std::move(event));
     }
@@ -515,6 +570,7 @@ struct FusionLightProcessor::SharedState {
     std::deque<Event> delivery;
     std::deque<CwbSample> screen_samples;
     LuxMedianFilter lux_filter;
+    LowLightStabilizer low_light;
     std::chrono::nanoseconds minimum_frame_start{0};
     int32_t brightness = -1;
     bool active = false;
@@ -581,6 +637,7 @@ void FusionLightProcessor::setEnabled(bool enabled) {
             std::lock_guard lock(state_->mutex);
             state_->active = true;
             state_->lux_filter.reset();
+            state_->low_light.reset();
             state_->screen_samples.clear();
             state_->waiting_for_sample.reset();
             state_->delivery.clear();
