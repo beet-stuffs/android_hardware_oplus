@@ -329,20 +329,22 @@ std::optional<CwbSample> SelectScreenSample(std::chrono::nanoseconds event_time,
 // Stock LuxMedianFiltering from the sensor service: reports a fixed rank of the last
 // LuxFilterNum lux values, the median by default. A jump larger than LuxDeltaMax, or a gap of
 // 2s or more, restarts the window and is reported right away.
-// Stock low light stability rules for under-display sensors, from StabilityProcess in
-// oplus-services. In the dark this sensor reads 0 or about 2-3 lux depending on what the screen
-// shows (readings under LowLightAccuracy are reported as 0).
-// - A rise only counts from 4.2 lux (STABLE_RIGHT_MIN_LUX_UNDER_SCREEN_LIGHT with
-//   persist.sys.oplus.lowlightreport=1, the default).
-// - From 2 lux or less, a drop only counts once the lux of the last 10 s sums to sqrt(2) or less
-//   (WeakLightSpecialShakeRange, on by default).
-// Otherwise the last reported lux is repeated.
-class LowLightStabilizer {
+// Stock hysteresis for under-display sensors: StabilityProcess in oplus-services, StableScene,
+// main sensor only. The last reported lux is repeated until either
+// - a reading leaves the large change range around it, or
+// - readings stay outside the narrower small change range, on the same side, for 4 s.
+// A large change that reverts within 1.2 s is undone, so a stray reading never sticks and the
+// framework's debounce can drop it.
+// In the dark this sensor reads 0 or about 2-3 lux depending on what the screen shows, so from
+// 2 lux or less a drop only counts once the lux of the last 10 s sums to sqrt(2) or less.
+class StabilityFilter {
   public:
     void reset() {
         window_.clear();
         window_sum_ = 0.0;
         reported_.reset();
+        previous_.reset();
+        side_ = 0;
     }
 
     float next(float lux, int64_t timestamp) {
@@ -358,21 +360,98 @@ class LowLightStabilizer {
             window_sum_ -= window_.front().second;
             window_.pop_front();
         }
+        if (!reported_.has_value()) {
+            return report(lux);
+        }
 
-        if (reported_.has_value()) {
-            if (lux > *reported_ && lux < kRiseMinLux) {
-                return *reported_;
-            }
-            if (lux < *reported_ && *reported_ <= kWeakLightLux && window_sum_ > kWeakLightSumLux) {
-                return *reported_;
+        if (previous_.has_value()) {
+            const auto [low, high] = LargeRange(*previous_);
+            if (timestamp - changed_at_ > kSettleNs) {
+                previous_.reset();
+            } else if (lux >= low && lux <= high) {
+                report(*previous_);
+                previous_.reset();
             }
         }
-        reported_ = lux;
-        return lux;
+
+        const float base = *reported_;
+        const bool may_drop = base > kWeakLightLux || window_sum_ <= kWeakLightSumLux;
+        const auto [low, high] = LargeRange(base);
+        if (lux > high || (lux < low && may_drop)) {
+            if (!previous_.has_value()) {
+                previous_ = base;
+                changed_at_ = timestamp;
+            }
+            return report(lux);
+        }
+
+        const float width = high - low;
+        const float small_high = std::min(
+                std::max(base + width * SmallShare(base, false), kSmallRiseMinLux), high);
+        const float small_low = std::max(base - width * SmallShare(base, true), low);
+        const int side = lux > small_high ? 1 : (lux < small_low && may_drop) ? -1 : 0;
+        if (side != side_) {
+            side_ = side;
+            since_ = timestamp;
+            run_sum_ = 0.0;
+            run_count_ = 0;
+        }
+        if (side == 0) {
+            return base;
+        }
+        run_sum_ += lux;
+        ++run_count_;
+        // shortcut: matures on the next reading, so a sensor that stops reporting while the light
+        // is steady would need a timer here.
+        if (timestamp - since_ >= kSmallChangeNs) {
+            return report(static_cast<float>(run_sum_ / run_count_));
+        }
+        return base;
     }
 
   private:
-    static constexpr float kRiseMinLux = 4.2f;
+    float report(float lux) {
+        reported_ = lux;
+        side_ = 0;
+        return lux;
+    }
+
+    static std::pair<float, float> LargeRange(float base) {
+        const float low = base <= 30.0f     ? base / 4.0f
+                          : base <= 300.0f  ? base / 6.0f + 2.5f
+                          : base <= 1080.0f ? base / 1.6f - 135.0f
+                                            : base / 2.0f;
+        float high = base <= 20.0f    ? 2.5f * base
+                     : base <= 35.0f  ? 10.0f * base - 150.0f
+                     : base <= 500.0f ? 2.0f * base + 130.0f
+                                      : 1.5f * base + 380.0f;
+        high = std::min(high, base + 2000.0f);
+        return {std::max(base + (low - base) * kSceneWeight, 0.0f),
+                std::max(base + (high - base) * kSceneWeight, kLargeRiseMinLux)};
+    }
+
+    // Share of the large range that makes a small change.
+    static float SmallShare(float base, bool down) {
+        if (base > 20.0f && base <= 40.0f) {
+            if (base <= 25.0f) return down ? 0.1066f : 0.1429f;
+            if (base <= 30.0f) return down ? 0.0842f : 0.1656f;
+            return down ? 0.0896f : 0.1603f;
+        }
+        if (base <= 2.0f) return down ? 0.2853f : 0.3138f;
+        if (base <= 4.0f) return 0.2778f;
+        if (base <= 6.0f) return 0.2593f;
+        if (base <= 8.0f) return 0.25f;
+        if (base <= 10.0f) return 0.2444f;
+        if (base <= 15.0f) return 0.1926f;
+        if (base <= 20.0f) return 0.1778f;
+        return base <= 5000.0f ? 0.125f : 0.2f;
+    }
+
+    static constexpr float kSceneWeight = 0.85f;
+    static constexpr float kLargeRiseMinLux = 7.01f;
+    static constexpr float kSmallRiseMinLux = 4.2f;
+    static constexpr int64_t kSettleNs = 1'200'000'000;
+    static constexpr int64_t kSmallChangeNs = 4'000'000'000;
     static constexpr float kWeakLightLux = 2.0f;
     static constexpr double kWeakLightSumLux = 1.41421356;
     static constexpr int64_t kWeakLightWindowNs = 10'000'000'000;
@@ -380,6 +459,12 @@ class LowLightStabilizer {
     std::deque<std::pair<int64_t, float>> window_;
     double window_sum_ = 0.0;
     std::optional<float> reported_;
+    std::optional<float> previous_;
+    int64_t changed_at_ = 0;
+    int side_ = 0;
+    int64_t since_ = 0;
+    double run_sum_ = 0.0;
+    int run_count_ = 0;
 };
 
 class LuxMedianFilter {
@@ -464,7 +549,7 @@ struct FusionLightProcessor::SharedState {
     void enqueueDeliveryLocked(Event event) {
         if (event.sensorType == SensorType::LIGHT) {
             event.u.scalar = lux_filter.next(event.u.scalar, event.timestamp);
-            event.u.scalar = low_light.next(event.u.scalar, event.timestamp);
+            event.u.scalar = stability.next(event.u.scalar, event.timestamp);
         }
         delivery.push_back(std::move(event));
     }
@@ -570,7 +655,7 @@ struct FusionLightProcessor::SharedState {
     std::deque<Event> delivery;
     std::deque<CwbSample> screen_samples;
     LuxMedianFilter lux_filter;
-    LowLightStabilizer low_light;
+    StabilityFilter stability;
     std::chrono::nanoseconds minimum_frame_start{0};
     int32_t brightness = -1;
     bool active = false;
@@ -637,7 +722,7 @@ void FusionLightProcessor::setEnabled(bool enabled) {
             std::lock_guard lock(state_->mutex);
             state_->active = true;
             state_->lux_filter.reset();
-            state_->low_light.reset();
+            state_->stability.reset();
             state_->screen_samples.clear();
             state_->waiting_for_sample.reset();
             state_->delivery.clear();
