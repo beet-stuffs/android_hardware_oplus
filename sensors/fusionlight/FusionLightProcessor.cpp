@@ -807,6 +807,9 @@ void FusionLightProcessor::process(const Event& event, int32_t fusion_light_hand
         }
     }
     int32_t brightness = event.u.data[3];
+    // The profiles stop at 4095 and fall back to the darkest range above it; sunlight boost
+    // levels go higher.
+    brightness = std::min(brightness, 4095);
     // Stock treats brightness below 2 as screen off.
     if (brightness < 2) {
         brightness = 0;
